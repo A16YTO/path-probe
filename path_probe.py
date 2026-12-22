@@ -94,6 +94,12 @@ if __name__ == "__main__":
         default=None,
         help="Comma-separated HTTP status codes to count as hits (e.g., 200,301,403). Overrides the default hit list.",
     )
+    parser.add_argument(
+        "--output",
+        type = Path,
+        default = None,
+        help ="optional path to write scan results (matches terminal output)"
+    )
     args = parser.parse_args()
 
     # Use custom --status codes when provided; otherwise fall back to the default hit set
@@ -116,43 +122,74 @@ if __name__ == "__main__":
     # Load and deduplicate paths, then build the full list of URLs to probe
     paths = read_paths(args.wordlist)
     urls = build_urls(args.url, paths)
+        # Open output file before probing so invalid/unwritable paths fail fast (exit 1)
+    out_file = None
+    if args.output is not None:
+        try:
+            # Create missing parent folders and truncate/overwrite any existing output file
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            out_file = args.output.open("w", encoding="utf-8")
+        except OSError as exc:
+            print(f"[ERROR]: cannot open output file {args.output}: {exc}", file=sys.stderr)
+            sys.exit(1)
 
     hits = 0  # Counter for matching HTTP status codes printed on the main thread
 
-    # Skip pool creation if there are no target URLs to probe
-    if urls:
-        # Avoid spawning idle worker threads beyond the number of queued URLs
-        max_workers = min(args.threads, len(urls))
+    # Always close out_file on exit, including errors or KeyboardInterrupt
+    try:
+        # Skip pool creation if there are no target URLs to probe
+        if urls:
+            # Avoid spawning idle worker threads beyond the number of queued URLs
+            max_workers = min(args.threads, len(urls))
 
-        # Automatically shut down and join worker threads when the block exits
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # Queue every probe immediately; each entry is a Future ticket, not the final response
-            futures = [
-                executor.submit(probe_url, url, timeout=args.timeout)
-                for url in urls
-            ]
+            # Automatically shut down and join worker threads when the block exits
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                # Queue every probe immediately; each entry is a Future ticket, not the final response
+                futures = [
+                    executor.submit(probe_url, url, timeout=args.timeout)
+                    for url in urls
+                ]
 
-            # Process results in completion order (not necessarily paths.txt order) on the main thread
-            for future in as_completed(futures):
-                # Block until this specific Future finishes; re-raises unhandled worker exceptions
-                result = future.result()
-                status = result["status"]
-                url_tested = result["url"]
-                err = result["error"]
+                # Process results in completion order (not necessarily paths.txt order) on the main thread
+                for future in as_completed(futures):
+                    # Block until this specific Future finishes; re-raises unhandled worker exceptions
+                    result = future.result()
+                    status = result["status"]
+                    url_tested = result["url"]
+                    err = result["error"]
 
-                if status is None:
-                    # Transport/network failure (DNS, connection refused, timeout)
-                    print(f"[ERROR]: {url_tested} {err}")
-                elif status in status_codes:
-                    # Safe to increment without a Lock because only the main thread updates hits
-                    hits += 1
-                    print(f"[HIT] {status} > {url_tested}")
-                elif not args.only_hits:
-                    # Non-hit HTTP responses are hidden when --only-hits is enabled
-                    if status == 404:
-                        print(f"[404] {url_tested}")
-                    else:
-                        print(status, url_tested, err)
+                    if status is None:
+                        # Transport/network failure (DNS, connection refused, timeout)
+                        line = f"[ERROR]: {url_tested} {err}"
+                        print(line)
+                        if out_file is not None:
+                            # Mirror terminal line to file on the main thread (no lock needed)
+                            out_file.write(line + "\n")
+                    elif status in status_codes:
+                        # Safe to increment without a Lock because only the main thread updates hits
+                        hits += 1
+                        line = f"[HIT] {status} > {url_tested}"
+                        print(line)
+                        if out_file is not None:
+                            out_file.write(line + "\n")
+                    elif not args.only_hits:
+                        # Non-hit HTTP responses are hidden when --only-hits is enabled
+                        if status == 404:
+                            line = f"[404] {url_tested}"
+                        else:
+                            line = f"{status} {url_tested} {err}"
+                        print(line)
+                        if out_file is not None:
+                            out_file.write(line + "\n")
 
-    # Final scan summary using the original target count
-    print(f"Summary: {hits} hits out of {len(urls)} urls")
+        # Final scan summary using the original target count
+        summary = f"Summary: {hits} hits out of {len(urls)} urls"
+        print(summary)
+        if out_file is not None:
+            # Record final summary at the bottom of the output file
+            out_file.write(summary + "\n")
+    finally:
+        if out_file is not None:
+            # Flush and release the file descriptor
+            out_file.close()
+
