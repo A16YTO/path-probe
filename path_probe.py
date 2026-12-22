@@ -7,6 +7,8 @@ import sys  # Write errors to stderr and exit with non-zero status codes
 from build_urls import build_urls  # Combine base URL and paths into target URLs
 from probe_url import probe_url  # Send a single HTTP request and return status/error info
 
+DEFAULT_STATUS_CODES = {200, 301, 302, 401, 403}  # Default HTTP status codes treated as hits
+
 
 def read_paths(path):
     """Read candidate paths from a wordlist, stripping comments and duplicates."""
@@ -33,6 +35,26 @@ def read_paths(path):
     return paths
 
 
+def parse_status_codes(raw_value):
+    """Parse comma-separated HTTP status codes into a validated set of integers."""
+    codes = set()  # Deduplicated set for fast membership checks in the result loop
+
+    for part in raw_value.split(","):
+        token = part.strip()  # Ignore spaces around commas (e.g., "200, 403")
+        if not token or not token.isdigit():
+            # Reject empty segments (e.g., "200,,403") and non-numeric tokens
+            raise ValueError(f"invalid status code: {part!r}")
+
+        code = int(token)
+        if not 100 <= code <= 599:
+            # Enforce standard HTTP status code bounds
+            raise ValueError(f"status code out of range (100 - 599): {code}")
+
+        codes.add(code)
+
+    return codes
+
+
 if __name__ == "__main__":
     # Resolve paths.txt relative to this script so running from another folder still works
     wordlist_path = Path(__file__).resolve().parent / "paths.txt"
@@ -53,7 +75,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--only-hits",
         action="store_true",
-        help="Hide 404 responses and print only matching hit status codes (200, 301, 302, 401, 403).",
+        help="Hide non-hit responses and print only matching hit status codes.",
     )
     parser.add_argument(
         "--timeout",
@@ -67,7 +89,21 @@ if __name__ == "__main__":
         default=10,
         help="Number of concurrent worker threads. Defaults to 10.",
     )
+    parser.add_argument(
+        "--status",
+        default=None,
+        help="Comma-separated HTTP status codes to count as hits (e.g., 200,301,403). Overrides the default hit list.",
+    )
     args = parser.parse_args()
+
+    # Use custom --status codes when provided; otherwise fall back to the default hit set
+    if args.status is not None:
+        try:
+            status_codes = parse_status_codes(args.status)
+        except ValueError as exc:
+            parser.error(f"--status {exc}")
+    else:
+        status_codes = DEFAULT_STATUS_CODES
 
     # Reject NaN, +/-inf, 0, and negative timeouts before sending any traffic (exit 2)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -81,8 +117,7 @@ if __name__ == "__main__":
     paths = read_paths(args.wordlist)
     urls = build_urls(args.url, paths)
 
-    hits = 0  # Counter for interesting HTTP status codes printed on the main thread
-    status_codes = (200, 301, 302, 401, 403)
+    hits = 0  # Counter for matching HTTP status codes printed on the main thread
 
     # Skip pool creation if there are no target URLs to probe
     if urls:
@@ -112,13 +147,12 @@ if __name__ == "__main__":
                     # Safe to increment without a Lock because only the main thread updates hits
                     hits += 1
                     print(f"[HIT] {status} > {url_tested}")
-                elif status == 404:
-                    # Respect --only-hits by hiding missing paths
-                    if not args.only_hits:
-                        print(f"[404] {url_tested}")
                 elif not args.only_hits:
-                    # Other HTTP status codes (e.g., 405, 500), hidden when --only-hits is set
-                    print(status, url_tested, err)
+                    # Non-hit HTTP responses are hidden when --only-hits is enabled
+                    if status == 404:
+                        print(f"[404] {url_tested}")
+                    else:
+                        print(status, url_tested, err)
 
     # Final scan summary using the original target count
     print(f"Summary: {hits} hits out of {len(urls)} urls")
