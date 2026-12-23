@@ -1,34 +1,34 @@
-import argparse  # Parse CLI flags and generate --help output
-from concurrent.futures import ThreadPoolExecutor, as_completed  # Run HTTP probes concurrently across worker threads
-import math  # Validate that --timeout is finite (rejects NaN and inf)
-from pathlib import Path  # Cross-platform path handling for the default wordlist
-import sys  # Write errors to stderr and exit with non-zero status codes
+import argparse  # Parse CLI flags at bumuo ng --help output
+from concurrent.futures import ThreadPoolExecutor, as_completed  # Magpatakbo ng HTTP probes nang sabay-sabay sa worker threads
+import math  # I-validate na finite ang --timeout (hinaharang ang NaN at inf)
+from pathlib import Path  # Cross-platform path handling para sa files at folders
+import sys  # Magsulat ng fatal errors sa stderr at mag-exit nang non-zero
 
-from build_urls import build_urls  # Combine base URL and paths into target URLs
-from probe_url import probe_url  # Send a single HTTP request and return status/error info
+from build_urls import build_urls  # Pinagsasama ang base URL at candidate paths
+from probe_url import probe_url  # Nagpapadala ng isang HTTP request at nagbabalik ng normalized result dict
 
-DEFAULT_STATUS_CODES = {200, 301, 302, 401, 403}  # Default HTTP status codes treated as hits
+DEFAULT_STATUS_CODES = {200, 301, 302, 401, 403}  # Default na HTTP status codes na itinuturing na hit
 
 
 def read_paths(path):
     """Read candidate paths from a wordlist, stripping comments and duplicates."""
-    paths = []
-    seen = set()  # Track already-added paths to preserve order while deduplicating
+    paths = []  # Mag-iimbak ng final na listahan ng unique paths sa unang pagkakasunod-sunod
+    seen = set()  # Mabilis na lookup set para maiwasan ang duplicate entries
 
     try:
-        with open(path, encoding="utf-8") as file:
+        with open(path, encoding="utf-8") as file:  # Buksan ang wordlist gamit ang UTF-8 encoding
             for line in file:
-                # Strip inline comments starting with '#' and trim surrounding whitespace
+                # Tanggalin ang inline comments na nagsisimula sa '#' at i-trim ang spaces
                 cleaned = line.split("#", 1)[0].strip()
-                if cleaned and cleaned not in seen:
+                if cleaned and cleaned not in seen:  # Laktawan ang blank lines at duplicates
                     seen.add(cleaned)
                     paths.append(cleaned)
     except FileNotFoundError:
-        # Missing wordlist is a fatal input error; report to stderr and exit 1
+        # Fatal input error kung wala ang wordlist; i-report sa stderr at exit 1
         print(f"wordlist not found: {path}", file=sys.stderr)
         sys.exit(1)
     except OSError as exc:
-        # Catch directories, permission errors, and other OS-level read failures
+        # Saluhin ang directories, permission errors, o iba pang OS read failures
         print("[ERROR]", path, exc, file=sys.stderr)
         sys.exit(1)
 
@@ -37,17 +37,17 @@ def read_paths(path):
 
 def parse_status_codes(raw_value):
     """Parse comma-separated HTTP status codes into a validated set of integers."""
-    codes = set()  # Deduplicated set for fast membership checks in the result loop
+    codes = set()  # Deduplicated set para sa mabilis na membership checks sa result loop
 
     for part in raw_value.split(","):
-        token = part.strip()  # Ignore spaces around commas (e.g., "200, 403")
+        token = part.strip()  # Tanggalin ang spaces sa paligid ng comma (hal. "200, 403")
         if not token or not token.isdigit():
-            # Reject empty segments (e.g., "200,,403") and non-numeric tokens
+            # Harangan ang empty segments (hal. "200,,403") at non-numeric tokens
             raise ValueError(f"invalid status code: {part!r}")
 
         code = int(token)
         if not 100 <= code <= 599:
-            # Enforce standard HTTP status code bounds
+            # Siguraduhing pasok sa standard HTTP status code bounds
             raise ValueError(f"status code out of range (100 - 599): {code}")
 
         codes.add(code)
@@ -57,13 +57,28 @@ def parse_status_codes(raw_value):
 
 def emit_line(line: str, out_file=None) -> None:
     """Write a line to stdout and optionally mirror it to an open output file."""
-    print(line)
-    if out_file is not None:
-        out_file.write(f"{line}\n")
+    print(line)  # Ipakita ang linya sa live terminal output
+    if out_file is not None:  # Gamitin ang `is not None` para malinaw at eksakto ang check
+        out_file.write(f"{line}\n")  # Magdagdag ng manual newline dahil hindi naglalagay ang write()
+
+
+def format_meta(result: dict) -> str:
+    """Format optional response metadata (length and redirect target)."""
+    parts = []  # Mag-iipon ng non-empty metadata fragments
+    length = result.get("length")  # Opsyonal na Content-Length (bytes) mula sa probe_url
+    redirect_url = result.get("redirect_url")  # Opsyonal na final URL kung nag-redirect
+
+    if length is not None:  # Ipakita ang byte size kahit 0B ang sagot
+        parts.append(f"{length}B")
+    if redirect_url:  # Ipakita lang ang redirect arrow kapag may ibang final URL
+        parts.append(f"-> {redirect_url}")
+
+    # Balutin sa parentheses kapag may metadata; kung wala, empty string para malinis ang linya
+    return f" ({', '.join(parts)})" if parts else ""
 
 
 if __name__ == "__main__":
-    # Resolve paths.txt relative to this script so running from another folder still works
+    # I-anchor ang default paths.txt sa folder ng script kahit iba ang current working directory
     wordlist_path = Path(__file__).resolve().parent / "paths.txt"
 
     parser = argparse.ArgumentParser(
@@ -107,85 +122,86 @@ if __name__ == "__main__":
         default=None,
         help="Optional path to write scan results (matches terminal output)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args()  # I-parse ang lahat ng CLI arguments
 
-    # Use custom --status codes when provided; otherwise fall back to the default hit set
+    # Gamitin ang custom --status kung ibinigay; kundi, fallback sa DEFAULT_STATUS_CODES
     if args.status is not None:
         try:
             status_codes = parse_status_codes(args.status)
         except ValueError as exc:
-            parser.error(f"--status {exc}")
+            parser.error(f"--status {exc}")  # Exit 2 sa maling status input
     else:
         status_codes = DEFAULT_STATUS_CODES
 
-    # Reject NaN, +/-inf, 0, and negative timeouts before sending any traffic (exit 2)
+    # Harangan ang NaN, +/-inf, 0, at negative timeouts bago magpadala ng traffic (exit 2)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
 
-    # Reject zero or negative worker counts so ThreadPoolExecutor never gets an invalid count
+    # Harangan ang zero o negative threads para hindi mag-error ang ThreadPoolExecutor (exit 2)
     if args.threads < 1:
         parser.error("--threads must be at least 1")
 
-    # Load and deduplicate paths, then build the full list of URLs to probe
+    # Basahin at i-dedupe ang wordlist, tapos buuin ang buong listahan ng target URLs
     paths = read_paths(args.wordlist)
     urls = build_urls(args.url, paths)
 
-    # Open output file before probing so invalid/unwritable paths fail fast (exit 1)
+    # Buksan ang output file bago mag-probe para mag-fail fast (exit 1) kung invalid o unwritable
     out_file = None
     if args.output is not None:
         try:
-            # Create missing parent folders and truncate/overwrite any existing output file
+            # Gumawa ng missing parent directories at i-overwrite ang existing output file
             args.output.parent.mkdir(parents=True, exist_ok=True)
             out_file = args.output.open("w", encoding="utf-8")
         except OSError as exc:
             print(f"[ERROR]: cannot open output file {args.output}: {exc}", file=sys.stderr)
             sys.exit(1)
 
-    hits = 0  # Counter for matching HTTP status codes printed on the main thread
+    hits = 0  # Counter ng matching hits na ina-update lang sa main thread
 
-    # Always close out_file on exit, including errors or KeyboardInterrupt
+    # Laging isara ang out_file paglabas, kahit magka-exception o mag-KeyboardInterrupt
     try:
-        # Skip pool creation if there are no target URLs to probe
+        # Laktawan ang pool creation kung walang target URLs
         if urls:
-            # Avoid spawning idle worker threads beyond the number of queued URLs
+            # Iwasan ang sobrang idle threads kung mas kaunti ang URLs kaysa --threads
             max_workers = min(args.threads, len(urls))
 
-            # Automatically shut down and join worker threads when the block exits
+            # Awtomatikong sinasara at hinihintay matapos ang worker threads paglabas ng block
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Queue every probe immediately; each entry is a Future ticket, not the final response
+                # I-queue agad ang lahat ng probe tasks; Future tickets muna ang hawak natin
                 futures = [
                     executor.submit(probe_url, url, timeout=args.timeout)
                     for url in urls
                 ]
 
-                # Process results in completion order (not necessarily paths.txt order) on the main thread
+                # Iproseso ang resulta habang natatapos (hindi laging paths.txt order) sa main thread
                 for future in as_completed(futures):
-                    # Block until this specific Future finishes; re-raises unhandled worker exceptions
-                    result = future.result()
-                    status = result["status"]
-                    url_tested = result["url"]
-                    err = result["error"]
+                    result = future.result()  # Kunin ang dict; re-raises unhandled worker exceptions
+                    status = result["status"]  # HTTP status code o None kung transport failure
+                    url_tested = result["url"]  # Target URL na na-probe
+                    err = result["error"]  # Error message o None
+                    meta = format_meta(result)  # I-format ang length at redirect metadata kung meron
 
                     if status is None:
-                        # Transport/network failure (DNS, connection refused, timeout)
+                        # Transport/network failure (walang HTTP headers/redirect metadata)
                         emit_line(f"[ERROR]: {url_tested} {err}", out_file)
                     elif status in status_codes:
-                        # Safe to increment without a Lock because only the main thread updates hits
+                        # Ligtas i-increment nang walang Lock dahil main thread lang ang gumagalaw nito
                         hits += 1
-                        emit_line(f"[HIT] {status} > {url_tested}", out_file)
+                        emit_line(f"[HIT] {status}{meta} > {url_tested}", out_file)
                     elif not args.only_hits:
-                        # Non-hit HTTP responses are hidden when --only-hits is enabled
+                        # Itinatago ang non-hit HTTP codes kapag naka-enable ang --only-hits
                         if status == 404:
-                            emit_line(f"[404] {url_tested}", out_file)
+                            emit_line(f"[404]{meta} {url_tested}", out_file)
                         elif err:
-                            emit_line(f"{status} {url_tested} {err}", out_file)
+                            # Isama lang ang err kung may laman talaga para walang stray None
+                            emit_line(f"{status}{meta} {url_tested} {err}", out_file)
                         else:
-                            emit_line(f"{status} {url_tested}", out_file)
+                            emit_line(f"{status}{meta} {url_tested}", out_file)
 
-        # Final scan summary using the original target count
+        # Huling summary gamit ang kabuuang target URLs
         summary = f"Summary: {hits} hits out of {len(urls)} urls"
         emit_line(summary, out_file)
     finally:
         if out_file is not None:
-            # Flush and release the file descriptor
+            # I-flush at i-release ang file descriptor
             out_file.close()
