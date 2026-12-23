@@ -55,6 +55,13 @@ def parse_status_codes(raw_value):
     return codes
 
 
+def emit_line(line: str, out_file=None) -> None:
+    """Write a line to stdout and optionally mirror it to an open output file."""
+    print(line)
+    if out_file is not None:
+        out_file.write(f"{line}\n")
+
+
 if __name__ == "__main__":
     # Resolve paths.txt relative to this script so running from another folder still works
     wordlist_path = Path(__file__).resolve().parent / "paths.txt"
@@ -96,9 +103,9 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--output",
-        type = Path,
-        default = None,
-        help ="optional path to write scan results (matches terminal output)"
+        type=Path,
+        default=None,
+        help="Optional path to write scan results (matches terminal output)",
     )
     args = parser.parse_args()
 
@@ -122,7 +129,8 @@ if __name__ == "__main__":
     # Load and deduplicate paths, then build the full list of URLs to probe
     paths = read_paths(args.wordlist)
     urls = build_urls(args.url, paths)
-        # Open output file before probing so invalid/unwritable paths fail fast (exit 1)
+
+    # Open output file before probing so invalid/unwritable paths fail fast (exit 1)
     out_file = None
     if args.output is not None:
         try:
@@ -160,36 +168,24 @@ if __name__ == "__main__":
 
                     if status is None:
                         # Transport/network failure (DNS, connection refused, timeout)
-                        line = f"[ERROR]: {url_tested} {err}"
-                        print(line)
-                        if out_file is not None:
-                            # Mirror terminal line to file on the main thread (no lock needed)
-                            out_file.write(line + "\n")
+                        emit_line(f"[ERROR]: {url_tested} {err}", out_file)
                     elif status in status_codes:
                         # Safe to increment without a Lock because only the main thread updates hits
                         hits += 1
-                        line = f"[HIT] {status} > {url_tested}"
-                        print(line)
-                        if out_file is not None:
-                            out_file.write(line + "\n")
+                        emit_line(f"[HIT] {status} > {url_tested}", out_file)
                     elif not args.only_hits:
                         # Non-hit HTTP responses are hidden when --only-hits is enabled
                         if status == 404:
-                            line = f"[404] {url_tested}"
+                            emit_line(f"[404] {url_tested}", out_file)
+                        elif err:
+                            emit_line(f"{status} {url_tested} {err}", out_file)
                         else:
-                            line = f"{status} {url_tested} {err}"
-                        print(line)
-                        if out_file is not None:
-                            out_file.write(line + "\n")
+                            emit_line(f"{status} {url_tested}", out_file)
 
         # Final scan summary using the original target count
         summary = f"Summary: {hits} hits out of {len(urls)} urls"
-        print(summary)
-        if out_file is not None:
-            # Record final summary at the bottom of the output file
-            out_file.write(summary + "\n")
+        emit_line(summary, out_file)
     finally:
         if out_file is not None:
             # Flush and release the file descriptor
             out_file.close()
-
